@@ -1,34 +1,37 @@
 
-import os
-from dotenv import load_dotenv
+import logging
+from typing import Any
+
 from google import genai
 from google.genai import types
 
-load_dotenv()
+from backend.config import Settings
 
-API_KEY = os.getenv("GEMINI_API_KEY")
-MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+
+logger = logging.getLogger(__name__)
+
+
+class LLMClientError(RuntimeError):
+    """Raised when a language model request fails or returns no text."""
 
 
 class LLMClient:
-    def __init__(self):
-        if not API_KEY:
-            raise ValueError("Gemini API 키가 설정되지 않았습니다.")
-
-        print("[OpenAgent] Gemini 클라이언트 초기화 중...", flush=True)
-
-        self.client = genai.Client(
-            api_key=API_KEY,
-            http_options=types.HttpOptions(
-                timeout=30000
+    def __init__(self, settings: Settings | None = None, client: Any | None = None):
+        self.settings = settings or Settings.from_env()
+        self.model = self.settings.gemini_model
+        self.client = (
+            client
+            if client is not None
+            else genai.Client(
+                api_key=self.settings.gemini_api_key,
+                http_options=types.HttpOptions(timeout=30000),
             )
         )
-
-        self.model = MODEL
-        print(f"[OpenAgent] 모델 설정 완료: {self.model}", flush=True)
+        logger.info("Gemini 클라이언트 초기화 완료 (model=%s)", self.model)
 
     def generate(self, prompt: str) -> str:
-        print("[OpenAgent] Gemini에 요청 전송...", flush=True)
+        if not prompt.strip():
+            raise ValueError("prompt는 빈 값일 수 없습니다.")
 
         try:
             response = self.client.models.generate_content(
@@ -36,24 +39,21 @@ class LLMClient:
                 contents=prompt
             )
 
-            print("[OpenAgent] 응답 수신 완료!", flush=True)
-            return response.text
-
-        except Exception as e:
-            print(f"[OpenAgent] API 요청 실패: {type(e).__name__}: {e}", flush=True)
-            return "Gemini API 요청에 실패했습니다."
+            text = response.text
+            if not isinstance(text, str) or not text.strip():
+                raise LLMClientError("Gemini API가 비어 있는 응답을 반환했습니다.")
+            return text
+        except LLMClientError:
+            raise
+        except Exception as exc:
+            logger.exception("Gemini API 요청에 실패했습니다.")
+            raise LLMClientError("Gemini API 요청에 실패했습니다.") from exc
 
 
 if __name__ == "__main__":
-    print("=== OpenAgent 테스트 시작 ===", flush=True)
-
-    llm = LLMClient()
-
-    result = llm.generate(
-        "너는 OpenAgent라는 개인 업무 자동화 AI 에이전트야. "
-        "네 역할을 한 문장으로 소개해 줘."
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-
-    print("\n=== Gemini 응답 ===")
-    print(result)
-    print("\n=== 테스트 종료 ===")
+    llm = LLMClient()
+    print(llm.generate("너는 OpenAgent라는 개인 업무 자동화 AI 에이전트야. 네 역할을 한 문장으로 소개해 줘."))
