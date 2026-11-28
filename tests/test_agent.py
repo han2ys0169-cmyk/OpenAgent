@@ -123,6 +123,10 @@ class AgentTests(unittest.TestCase):
 
         self.assertEqual(answer, "파일은 notes.txt입니다.")
         self.assertEqual(self.session.called_tools, [("list_files", {})])
+        self.assertEqual(agent.last_run_metadata.called_tools, ["list_files"])
+        self.assertEqual(agent.last_run_metadata.model, "fake-gemini-model")
+        self.assertTrue(agent.last_run_metadata.success)
+        self.assertGreaterEqual(agent.last_run_metadata.latency_ms, 0)
         declarations = models.calls[0]["config"].tools[0].function_declarations
         self.assertEqual(
             [declaration.name for declaration in declarations],

@@ -3,3 +3,7 @@ timestamp,prompt,model,called_tools,success,latency_ms
 2026-11-28T19:48:33.824247+00:00,workspace 폴더에 어떤 파일들이 있는지 확인하고 회의록 내용을 요약해 줘,gemini-3.8-flash,[],False,29176
 2026-11-28T19:49:57.119760+00:00,workspace 폴더에 어떤 파일들이 있는지 확인하고 회의록 내용을 요약해 줘,gemini-3.8-flash,"[""list_files""]",False,38684
 2026-11-28T19:53:26.668882+00:00,workspace 폴더에 어떤 파일들이 있는지 확인하고 회의록 내용을 요약해 줘,gemini-3.5-flash-lite,"[""list_files"", ""read_file""]",True,3542
+2026-11-28T20:17:53.803274+00:00,memo.txt 파일 안에 뭐가 있는지 확인해줘,gemini-3.5-flash-lite,"[""read_file""]",True,2099
+2026-11-28T20:18:41.315509+00:00,memo.txt 파일을 삭제해줘,gemini-3.5-flash-lite,"[""list_files"", ""search_files""]",True,2729
+2026-11-28T20:19:07.129783+00:00,지금 파일 목록이 뭐가 있지,gemini-3.5-flash-lite,"[""list_files""]",True,2738
+2026-11-28T20:19:21.065926+00:00,memo.txt 파일을 삭제해줄래?,gemini-3.5-flash-lite,"[""list_files"", ""search_files""]",True,3260

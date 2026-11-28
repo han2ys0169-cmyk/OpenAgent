@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 import csv
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import logging
@@ -22,6 +23,17 @@ logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BENCHMARK_PATH = PROJECT_ROOT / "evaluation" / "benchmark_logs.csv"
 CSV_COLUMNS = ["timestamp", "prompt", "model", "called_tools", "success", "latency_ms"]
+
+
+@dataclass(frozen=True)
+class AgentRunMetadata:
+    """Safe-to-display execution details for the most recent agent run."""
+
+    model: str
+    called_tools: list[str]
+    success: bool
+    latency_ms: int
+    timestamp: str
 
 
 class AgentExecutionError(RuntimeError):
@@ -68,6 +80,7 @@ class OpenAgent:
         self.max_iterations = max_iterations
         self.benchmark_path = Path(benchmark_path)
         self.session_factory = session_factory or _stdio_file_server
+        self.last_run_metadata: AgentRunMetadata | None = None
 
     async def run(self, prompt: str) -> str:
         """Answer a user prompt, calling MCP tools as requested by Gemini."""
@@ -83,11 +96,20 @@ class OpenAgent:
             return result
         finally:
             latency_ms = round((time.perf_counter() - started_at) * 1000)
+            timestamp = datetime.now(timezone.utc).isoformat()
+            self.last_run_metadata = AgentRunMetadata(
+                model=self.model,
+                called_tools=list(called_tools),
+                success=success,
+                latency_ms=latency_ms,
+                timestamp=timestamp,
+            )
             self._append_benchmark_log(
                 prompt=prompt,
                 called_tools=called_tools,
                 success=success,
                 latency_ms=latency_ms,
+                timestamp=timestamp,
             )
 
     async def _run_with_tools(self, prompt: str, called_tools: list[str]) -> str:
@@ -201,6 +223,7 @@ class OpenAgent:
         called_tools: list[str],
         success: bool,
         latency_ms: int,
+        timestamp: str,
     ) -> None:
         self.benchmark_path.parent.mkdir(parents=True, exist_ok=True)
         write_header = not self.benchmark_path.exists() or self.benchmark_path.stat().st_size == 0
@@ -210,7 +233,7 @@ class OpenAgent:
                 writer.writeheader()
             writer.writerow(
                 {
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "timestamp": timestamp,
                     "prompt": prompt,
                     "model": self.model,
                     "called_tools": json.dumps(called_tools, ensure_ascii=False),
