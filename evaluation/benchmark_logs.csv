@@ -1,0 +1,5 @@
+timestamp,prompt,model,called_tools,success,latency_ms
+2026-11-28T19:47:52.846029+00:00,workspace 폴더에 어떤 파일들이 있는지 확인하고 회의록 내용을 요약해 줘,gemini-3.8-flash,[],False,29201
+2026-11-28T19:48:33.824247+00:00,workspace 폴더에 어떤 파일들이 있는지 확인하고 회의록 내용을 요약해 줘,gemini-3.8-flash,[],False,29176
+2026-11-28T19:49:57.119760+00:00,workspace 폴더에 어떤 파일들이 있는지 확인하고 회의록 내용을 요약해 줘,gemini-3.8-flash,"[""list_files""]",False,38684
+2026-11-28T19:53:26.668882+00:00,workspace 폴더에 어떤 파일들이 있는지 확인하고 회의록 내용을 요약해 줘,gemini-3.5-flash-lite,"[""list_files"", ""read_file""]",True,3542

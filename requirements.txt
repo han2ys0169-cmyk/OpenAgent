@@ -1,3 +1,4 @@
 # 직접 사용하는 런타임 의존성
 google-genai==3.6.1
+mcp==1.30.0
 python-dotenv==1.2.4

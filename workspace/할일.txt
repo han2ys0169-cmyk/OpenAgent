@@ -1,0 +1,3 @@
+1. Gemini API와 MCP 서버 연동 테스트
+2. evaluation/benchmark_logs.csv 로그 기록 확인
+3. 5분 발표 시연 시나리오 작성
