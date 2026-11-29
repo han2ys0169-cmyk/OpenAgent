@@ -179,6 +179,21 @@ class SupabaseStoreTests(unittest.TestCase):
         self.store.delete_file("notes.txt")
         self.assertEqual(self.store.walk_files(), ["docs/plan.txt"])
 
+    def test_korean_workspace_names_round_trip_through_ascii_object_keys(self):
+        original_path = "자료/할일.txt"
+        self.store.write_file_bytes(original_path, "오늘 할 일".encode("utf-8"))
+
+        stored_path = next(iter(self.client.storage.bucket.files))
+        self.assertTrue(stored_path.isascii())
+        self.assertEqual(self.store.walk_files(), [original_path])
+        self.assertEqual(
+            self.store.read_file_bytes(original_path).decode("utf-8"),
+            "오늘 할 일",
+        )
+
+        self.store.delete_file(original_path)
+        self.assertEqual(self.store.walk_files(), [])
+
     def test_partial_supabase_configuration_is_reported(self):
         reset_supabase_store_for_tests()
         with patch.dict("os.environ", {"SUPABASE_URL": "https://example.supabase.co"}, clear=True):

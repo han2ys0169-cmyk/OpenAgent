@@ -88,18 +88,35 @@ def _workspace_files() -> list[str]:
     return sorted(files, key=str.lower)
 
 
-def _import_repository_workspace(store) -> int:
-    """Copy checked-out workspace files into an empty remote bucket on request."""
-    copied = 0
+def _repository_workspace_paths() -> list[str]:
+    """List repository workspace files that can be safely copied to cloud storage."""
     if not WORKSPACE_DIR.is_dir():
-        return copied
+        return []
     root = WORKSPACE_DIR.resolve()
+    paths = []
     for file_path in WORKSPACE_DIR.rglob("*"):
         if not file_path.is_file():
             continue
         try:
             file_path.resolve().relative_to(root)
-            relative_path = file_path.relative_to(WORKSPACE_DIR).as_posix()
+        except ValueError:
+            continue
+        paths.append(file_path.relative_to(WORKSPACE_DIR).as_posix())
+    return sorted(paths, key=str.lower)
+
+
+def _import_repository_workspace(store, relative_paths: list[str]) -> int:
+    """Copy selected checked-out workspace files to remote storage on request."""
+    copied = 0
+    if not WORKSPACE_DIR.is_dir():
+        return copied
+    root = WORKSPACE_DIR.resolve()
+    for relative_path in relative_paths:
+        file_path = (WORKSPACE_DIR / relative_path).resolve()
+        try:
+            file_path.resolve().relative_to(root)
+            if not file_path.is_file():
+                continue
             store.write_file_bytes(relative_path, file_path.read_bytes())
             copied += 1
         except (OSError, ValueError):
@@ -287,17 +304,6 @@ def main() -> None:
         if not workspace_files:
             if workspace_store is not None:
                 st.caption("클라우드 workspace가 비어 있습니다.")
-                if any(WORKSPACE_DIR.rglob("*.txt")) and st.button(
-                    "저장소의 기본 workspace 파일 가져오기",
-                    use_container_width=True,
-                    help="저장소에 포함된 workspace 파일을 비공개 Supabase 버킷으로 복사합니다.",
-                ):
-                    try:
-                        copied_count = _import_repository_workspace(workspace_store)
-                        st.success(f"기본 파일 {copied_count}개를 클라우드 workspace로 복사했습니다.")
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"기본 파일을 복사하지 못했습니다: {exc}")
             else:
                 st.caption("workspace/ 폴더에 파일이 없습니다.")
         else:
@@ -334,6 +340,24 @@ def main() -> None:
                 except Exception:
                     st.warning("클라우드 파일을 미리 볼 수 없습니다. 저장소 연결을 확인해 주세요.")
                     st.session_state.selected_workspace_file = None
+
+        if workspace_store is not None:
+            missing_repository_files = sorted(
+                set(_repository_workspace_paths()) - set(workspace_files), key=str.lower
+            )
+            if missing_repository_files and st.button(
+                "기본 workspace 파일 가져오기",
+                use_container_width=True,
+                help="아직 클라우드 버킷에 없는 저장소 기본 파일만 비공개 버킷으로 복사합니다.",
+            ):
+                try:
+                    copied_count = _import_repository_workspace(
+                        workspace_store, missing_repository_files
+                    )
+                    st.success(f"기본 파일 {copied_count}개를 클라우드 workspace로 복사했습니다.")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"기본 파일을 복사하지 못했습니다: {exc}")
 
         st.divider()
         st.subheader("예시 요청")
