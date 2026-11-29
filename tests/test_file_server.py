@@ -8,6 +8,40 @@ from unittest.mock import patch
 from mcp_servers import file_server
 
 
+class FakeObjectStore:
+    def __init__(self, files=None):
+        self.files = dict(files or {})
+
+    def list_entries(self, prefix=""):
+        prefix = prefix.strip("/")
+        start = f"{prefix}/" if prefix else ""
+        found = {}
+        for path in self.files:
+            if not path.startswith(start):
+                continue
+            remainder = path[len(start):]
+            if not remainder:
+                continue
+            name = remainder.split("/", 1)[0]
+            is_folder = "/" in remainder
+            found[name] = {"name": name, "id": None if is_folder else "object-id", "metadata": None}
+        return list(found.values())
+
+    def walk_files(self, prefix=""):
+        prefix = prefix.strip("/")
+        start = f"{prefix}/" if prefix else ""
+        return sorted(path for path in self.files if path.startswith(start))
+
+    def read_file_bytes(self, path):
+        return self.files[path]
+
+    def write_file_bytes(self, path, content):
+        self.files[path] = content
+
+    def delete_file(self, path):
+        del self.files[path]
+
+
 class FileServerTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -101,6 +135,40 @@ class FileServerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             file_server.delete_file("../secret.txt")
         self.assertTrue((self.root / "secret.txt").exists())
+
+    def test_supabase_file_tools_list_read_search_write_edit_and_delete(self):
+        store = FakeObjectStore({
+            "notes.txt": "첫 번째 메모\nOpenAgent 일정\n".encode("utf-8"),
+            "docs/plan.txt": "구현 계획\n".encode("utf-8"),
+        })
+        with patch.object(file_server, "get_supabase_store", return_value=store):
+            self.assertEqual(file_server.list_files(), ["docs/", "notes.txt"])
+            self.assertEqual(file_server.read_file("notes.txt"), "첫 번째 메모\nOpenAgent 일정\n")
+            self.assertEqual(
+                file_server.search_files("openagent"),
+                ["notes.txt:2 -> OpenAgent 일정"],
+            )
+            self.assertIn("저장했습니다", file_server.write_file("new/item.txt", "초기"))
+            self.assertEqual(file_server.read_file("new/item.txt"), "초기")
+            self.assertIn(
+                "수정했습니다",
+                file_server.edit_file("new/item.txt", "초기", "변경"),
+            )
+            self.assertEqual(file_server.read_file("new/item.txt"), "변경")
+            self.assertIn("삭제했습니다", file_server.delete_file("new/item.txt"))
+
+    def test_supabase_file_tools_reject_parent_directory_access(self):
+        store = FakeObjectStore({"notes.txt": b"safe"})
+        with patch.object(file_server, "get_supabase_store", return_value=store):
+            with self.assertRaises(ValueError):
+                file_server.write_file("../escaped.txt", "unsafe")
+            with self.assertRaises(ValueError):
+                file_server.read_file("../notes.txt")
+            with self.assertRaises(ValueError):
+                file_server.search_files("safe", "../")
+            with self.assertRaises(ValueError):
+                file_server.delete_file("../notes.txt")
+        self.assertEqual(store.files, {"notes.txt": b"safe"})
 
 
 if __name__ == "__main__":

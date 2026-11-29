@@ -17,6 +17,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from backend.llm_client import LLMClient
+from backend.supabase_store import get_supabase_store
 
 
 logger = logging.getLogger(__name__)
@@ -358,6 +359,20 @@ class OpenAgent:
         latency_ms: int,
         timestamp: str,
     ) -> None:
+        store = get_supabase_store()
+        if store is not None:
+            store.append_benchmark_log(
+                {
+                    "timestamp": timestamp,
+                    "prompt": prompt,
+                    "model": self.model,
+                    "called_tools": called_tools,
+                    "success": success,
+                    "latency_ms": latency_ms,
+                }
+            )
+            return
+
         self.benchmark_path.parent.mkdir(parents=True, exist_ok=True)
         write_header = not self.benchmark_path.exists() or self.benchmark_path.stat().st_size == 0
         with self.benchmark_path.open("a", newline="", encoding="utf-8") as csv_file:
