@@ -3,3 +3,4 @@ google-genai==3.6.1
 mcp==1.30.0
 python-dotenv==1.2.4
 streamlit==1.67.0
+supabase==2.34.1

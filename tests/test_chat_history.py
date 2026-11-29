@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from backend.chat_history import (
     append_chat_message,
@@ -66,6 +67,35 @@ class ChatHistoryTests(unittest.TestCase):
         self.assertEqual(updated[0]["content"], "완료")
         self.assertEqual(updated[0]["pending_action"]["status"], "approved")
         self.assertEqual(updated[1], second)
+
+    def test_default_history_uses_configured_supabase_store(self):
+        class FakeStore:
+            def __init__(self):
+                self.messages = []
+
+            def load_chat_history(self):
+                return list(self.messages)
+
+            def append_chat_message(self, message):
+                self.messages.append(message)
+                return list(self.messages)
+
+            def save_chat_history(self, messages):
+                self.messages = list(messages)
+
+            def update_chat_message(self, message_id, updates):
+                for message in self.messages:
+                    if message.get("message_id") == message_id:
+                        message.update(updates)
+                return list(self.messages)
+
+        store = FakeStore()
+        with patch("backend.chat_history.get_supabase_store", return_value=store):
+            self.assertEqual(load_chat_history(), [])
+            appended = append_chat_message({"role": "user", "content": "cloud"})
+            self.assertEqual(appended, [{"role": "user", "content": "cloud"}])
+            save_chat_history([])
+            self.assertEqual(load_chat_history(), [])
 
 
 if __name__ == "__main__":

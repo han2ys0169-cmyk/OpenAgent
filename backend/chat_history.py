@@ -6,6 +6,8 @@ from pathlib import Path
 import tempfile
 import threading
 
+from backend.supabase_store import get_supabase_store
+
 
 CHAT_HISTORY_PATH = Path(__file__).resolve().parent.parent / "database" / "chat_history.json"
 _CHAT_HISTORY_LOCK = threading.RLock()
@@ -57,18 +59,31 @@ def _write_unlocked(path: Path, messages: list[dict]) -> None:
 
 def load_chat_history(path: str | Path = CHAT_HISTORY_PATH) -> list[dict]:
     """Load messages, creating an empty JSON list on first use."""
+    if Path(path) == CHAT_HISTORY_PATH:
+        store = get_supabase_store()
+        if store is not None:
+            return store.load_chat_history()
     with _CHAT_HISTORY_LOCK:
         return _read_unlocked(Path(path))
 
 
 def save_chat_history(messages: list[dict], path: str | Path = CHAT_HISTORY_PATH) -> None:
     """Replace the shared history with the provided message list."""
+    if Path(path) == CHAT_HISTORY_PATH:
+        store = get_supabase_store()
+        if store is not None:
+            store.save_chat_history(messages)
+            return
     with _CHAT_HISTORY_LOCK:
         _write_unlocked(Path(path), messages)
 
 
 def append_chat_message(message: dict, path: str | Path = CHAT_HISTORY_PATH) -> list[dict]:
     """Append to the latest on-disk history and return the merged list."""
+    if Path(path) == CHAT_HISTORY_PATH:
+        store = get_supabase_store()
+        if store is not None:
+            return store.append_chat_message(message)
     with _CHAT_HISTORY_LOCK:
         history_path = Path(path)
         messages = _read_unlocked(history_path)
@@ -83,6 +98,10 @@ def update_chat_message(
     path: str | Path = CHAT_HISTORY_PATH,
 ) -> list[dict]:
     """Update one message by ID without overwriting newer messages from other sessions."""
+    if Path(path) == CHAT_HISTORY_PATH:
+        store = get_supabase_store()
+        if store is not None:
+            return store.update_chat_message(message_id, updates)
     with _CHAT_HISTORY_LOCK:
         history_path = Path(path)
         messages = _read_unlocked(history_path)

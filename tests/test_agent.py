@@ -8,6 +8,7 @@ import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from google.genai import types
 
@@ -205,6 +206,24 @@ class AgentTests(unittest.TestCase):
         with self.log_path.open(encoding="utf-8", newline="") as csv_file:
             rows = list(csv.DictReader(csv_file))
         self.assertEqual([row["prompt"] for row in rows], ["첫 요청", "두 번째 요청"])
+
+    def test_benchmark_log_uses_supabase_when_configured(self):
+        store = SimpleNamespace()
+        store.append_benchmark_log = lambda log: setattr(store, "saved_log", log)
+        agent, _ = self.make_agent([text_response("완료")])
+
+        with patch("backend.agent.get_supabase_store", return_value=store):
+            agent._append_benchmark_log(
+                prompt="클라우드 로그 테스트",
+                called_tools=["list_files"],
+                success=True,
+                latency_ms=321,
+                timestamp="2026-11-29T00:00:00+00:00",
+            )
+
+        self.assertEqual(store.saved_log["prompt"], "클라우드 로그 테스트")
+        self.assertEqual(store.saved_log["called_tools"], ["list_files"])
+        self.assertFalse(self.log_path.exists())
 
     def test_write_tool_pauses_until_approval_then_resumes(self):
         agent, models = self.make_agent(

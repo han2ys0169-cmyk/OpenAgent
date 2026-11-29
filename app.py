@@ -19,6 +19,7 @@ from backend.chat_history import (
     update_chat_message,
 )
 from backend.config import DEFAULT_GEMINI_MODEL
+from backend.supabase_store import get_supabase_store
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -65,8 +66,12 @@ def _authentication_gate() -> None:
     st.stop()
 
 
-def _workspace_files() -> list[Path]:
-    """Return current regular files that resolve inside workspace."""
+def _workspace_files() -> list[str]:
+    """Return relative workspace file paths from Supabase or local disk."""
+    store = get_supabase_store()
+    if store is not None:
+        return sorted(store.walk_files(), key=str.lower)
+
     if not WORKSPACE_DIR.is_dir():
         return []
 
@@ -79,8 +84,27 @@ def _workspace_files() -> list[Path]:
             path.resolve().relative_to(workspace_root)
         except ValueError:
             continue
-        files.append(path)
-    return sorted(files, key=lambda path: path.relative_to(WORKSPACE_DIR).as_posix().lower())
+        files.append(path.relative_to(WORKSPACE_DIR).as_posix())
+    return sorted(files, key=str.lower)
+
+
+def _import_repository_workspace(store) -> int:
+    """Copy checked-out workspace files into an empty remote bucket on request."""
+    copied = 0
+    if not WORKSPACE_DIR.is_dir():
+        return copied
+    root = WORKSPACE_DIR.resolve()
+    for file_path in WORKSPACE_DIR.rglob("*"):
+        if not file_path.is_file():
+            continue
+        try:
+            file_path.resolve().relative_to(root)
+            relative_path = file_path.relative_to(WORKSPACE_DIR).as_posix()
+            store.write_file_bytes(relative_path, file_path.read_bytes())
+            copied += 1
+        except (OSError, ValueError):
+            continue
+    return copied
 
 
 def _show_execution_details(metadata: dict | None) -> None:
@@ -204,6 +228,13 @@ def _metadata_to_dict(
 
 
 def _read_recent_logs() -> pd.DataFrame:
+    store = get_supabase_store()
+    if store is not None:
+        return pd.DataFrame(
+            store.load_recent_benchmark_logs(),
+            columns=["timestamp", "prompt", "model", "called_tools", "success", "latency_ms"],
+        )
+
     if not DEFAULT_BENCHMARK_PATH.is_file():
         return pd.DataFrame(
             columns=["timestamp", "prompt", "model", "called_tools", "success", "latency_ms"]
@@ -221,9 +252,11 @@ def main() -> None:
     st.title("OpenAgent - 자율 업무 에이전트")
     st.write(
         "자연어 요청을 Gemini가 해석하고, MCP 파일 서버의 읽기 도구를 실행한 뒤 "
-        "결과를 대화로 돌려줍니다. 실행 기록은 CSV 파일에 누적됩니다."
+        "결과를 대화로 돌려줍니다. 실행 기록은 설정된 저장소에 누적됩니다."
     )
     st.caption("구조: Streamlit UI → OpenAgent 실행 엔진 → Gemini LLM ↔ MCP 파일 서버 → workspace/")
+    if get_supabase_store() is not None:
+        st.caption("대화와 실행 기록은 Supabase 데이터베이스에, 작업 파일은 비공개 Storage 버킷에 저장됩니다.")
 
     if "messages" not in st.session_state:
         st.session_state.messages = load_chat_history()
@@ -249,13 +282,27 @@ def main() -> None:
 
         st.divider()
         st.subheader("workspace 파일")
+        workspace_store = get_supabase_store()
         workspace_files = _workspace_files()
         if not workspace_files:
-            st.caption("workspace/ 폴더에 파일이 없습니다.")
+            if workspace_store is not None:
+                st.caption("클라우드 workspace가 비어 있습니다.")
+                if any(WORKSPACE_DIR.rglob("*.txt")) and st.button(
+                    "저장소의 기본 workspace 파일 가져오기",
+                    use_container_width=True,
+                    help="저장소에 포함된 workspace 파일을 비공개 Supabase 버킷으로 복사합니다.",
+                ):
+                    try:
+                        copied_count = _import_repository_workspace(workspace_store)
+                        st.success(f"기본 파일 {copied_count}개를 클라우드 workspace로 복사했습니다.")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"기본 파일을 복사하지 못했습니다: {exc}")
+            else:
+                st.caption("workspace/ 폴더에 파일이 없습니다.")
         else:
             st.caption(f"파일 {len(workspace_files)}개 · 목록은 화면을 새로 그릴 때 갱신됩니다.")
-            for file_path in workspace_files:
-                relative_path = file_path.relative_to(WORKSPACE_DIR).as_posix()
+            for relative_path in workspace_files:
                 if st.button(
                     f"📄 {relative_path}",
                     key=f"workspace_file_{relative_path}",
@@ -265,10 +312,14 @@ def main() -> None:
 
             selected = st.session_state.selected_workspace_file
             if selected:
-                selected_path = (WORKSPACE_DIR / selected).resolve()
                 try:
-                    selected_path.relative_to(WORKSPACE_DIR.resolve())
-                    content = selected_path.read_text(encoding="utf-8")
+                    store = get_supabase_store()
+                    if store is not None:
+                        content = store.read_file_bytes(selected).decode("utf-8")
+                    else:
+                        selected_path = (WORKSPACE_DIR / selected).resolve()
+                        selected_path.relative_to(WORKSPACE_DIR.resolve())
+                        content = selected_path.read_text(encoding="utf-8")
                     st.markdown(f"**미리보기: `{selected}`**")
                     st.text_area(
                         "파일 내용",
@@ -279,6 +330,9 @@ def main() -> None:
                     )
                 except (OSError, UnicodeError, ValueError):
                     st.warning("파일을 미리 볼 수 없습니다.")
+                    st.session_state.selected_workspace_file = None
+                except Exception:
+                    st.warning("클라우드 파일을 미리 볼 수 없습니다. 저장소 연결을 확인해 주세요.")
                     st.session_state.selected_workspace_file = None
 
         st.divider()
@@ -307,6 +361,8 @@ def main() -> None:
                 st.dataframe(recent_logs, hide_index=True, use_container_width=True)
         except (OSError, UnicodeError, csv.Error, pd.errors.ParserError) as exc:
             st.warning(f"로그 파일을 읽지 못했습니다: {exc}")
+        except Exception:
+            st.warning("클라우드 실행 로그를 읽지 못했습니다. Supabase 설정을 확인해 주세요.")
 
         if os.getenv("APP_PASSWORD"):
             st.divider()
