@@ -7,7 +7,9 @@ tests and offline development do not require a live Supabase project.
 
 from __future__ import annotations
 
+import base64
 import os
+import re
 from threading import Lock
 from typing import Any
 
@@ -15,6 +17,8 @@ from typing import Any
 CHAT_TABLE = "chat_messages"
 LOG_TABLE = "benchmark_logs"
 DEFAULT_BUCKET = "openagent-workspace"
+_ENCODED_NAME_PREFIX = "__oa64__"
+_SAFE_OBJECT_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*\Z")
 
 
 class SupabaseConfigurationError(RuntimeError):
@@ -85,19 +89,28 @@ class SupabaseStore:
     def list_entries(self, prefix: str = "") -> list[dict]:
         """List the immediate children of a bucket folder, handling pagination."""
         bucket = self.client.storage.from_(self.bucket)
+        encoded_prefix = _encode_object_path(prefix)
         entries: list[dict] = []
         offset = 0
         page_size = 1000
         while True:
             page = bucket.list(
-                prefix,
+                encoded_prefix,
                 {
                     "limit": page_size,
                     "offset": offset,
                     "sortBy": {"column": "name", "order": "asc"},
                 },
             )
-            entries.extend(page or [])
+            entries.extend(
+                {
+                    **entry,
+                    "name": _decode_object_name(entry["name"]),
+                }
+                if entry.get("name")
+                else entry
+                for entry in (page or [])
+            )
             if len(page or []) < page_size:
                 return entries
             offset += page_size
@@ -117,17 +130,55 @@ class SupabaseStore:
         return found
 
     def read_file_bytes(self, path: str) -> bytes:
-        return self.client.storage.from_(self.bucket).download(path)
+        return self.client.storage.from_(self.bucket).download(
+            _encode_object_path(path)
+        )
 
     def write_file_bytes(self, path: str, content: bytes) -> None:
         self.client.storage.from_(self.bucket).upload(
-            path,
+            _encode_object_path(path),
             content,
-            file_options={"upsert": "true", "content-type": "text/plain; charset=utf-8"},
+            file_options={
+                "upsert": "true",
+                "content-type": "text/plain; charset=utf-8",
+            },
         )
 
     def delete_file(self, path: str) -> None:
-        self.client.storage.from_(self.bucket).remove([path])
+        self.client.storage.from_(self.bucket).remove([_encode_object_path(path)])
+
+
+def _encode_object_path(path: str) -> str:
+    """Encode unsafe or non-ASCII path segments for Supabase Storage object keys."""
+    if not path:
+        return ""
+    segments = path.split("/")
+    if any(not segment or segment in {".", ".."} for segment in segments):
+        raise ValueError("Storage 객체 경로에 빈 경로나 상위 경로는 사용할 수 없습니다.")
+    return "/".join(_encode_object_name(segment) for segment in segments)
+
+
+def _encode_object_name(name: str) -> str:
+    if _SAFE_OBJECT_NAME.fullmatch(name) and not name.startswith(_ENCODED_NAME_PREFIX):
+        return name
+    encoded = (
+        base64.urlsafe_b64encode(name.encode("utf-8"))
+        .decode("ascii")
+        .rstrip("=")
+    )
+    return f"{_ENCODED_NAME_PREFIX}{encoded}"
+
+
+def _decode_object_name(name: str) -> str:
+    if not name.startswith(_ENCODED_NAME_PREFIX):
+        return name
+    encoded = name[len(_ENCODED_NAME_PREFIX):]
+    padded = encoded + "=" * (-len(encoded) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+        return decoded if _encode_object_name(decoded) == name else name
+    except (ValueError, UnicodeDecodeError):
+        return name
 
 
 def _is_folder_entry(entry: dict) -> bool:
