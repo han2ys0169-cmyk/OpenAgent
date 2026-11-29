@@ -68,6 +68,66 @@ def search_files(keyword: str, sub_dir: str = "") -> list[str]:
     return matches if matches else [f"'{keyword}'와 일치하는 검색 결과가 없습니다."]
 
 
+@mcp.tool()
+def write_file(file_path: str, content: str) -> str:
+    """Create a UTF-8 text file or replace its entire content inside workspace."""
+    target_file = _resolve_safe_path(file_path)
+    if target_file == WORKSPACE_DIR:
+        return "오류: workspace 루트는 파일 경로로 사용할 수 없습니다."
+    if target_file.exists() and target_file.is_dir():
+        return f"오류: '{file_path}'는 디렉터리이므로 파일로 쓸 수 없습니다."
+
+    try:
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        target_file.write_text(content, encoding="utf-8")
+    except OSError as exc:
+        return f"오류: '{file_path}' 파일을 저장하지 못했습니다 ({exc})."
+    return f"'{file_path}' 파일을 저장했습니다."
+
+
+@mcp.tool()
+def edit_file(file_path: str, target_text: str, replacement_text: str) -> str:
+    """Replace matching text in a UTF-8 file inside workspace."""
+    target_file = _resolve_safe_path(file_path)
+    if not target_file.exists() or not target_file.is_file():
+        return f"오류: '{file_path}' 파일을 찾을 수 없습니다."
+    if not target_text:
+        return "오류: 바꿀 대상 텍스트(target_text)는 비어 있을 수 없습니다."
+
+    try:
+        original = target_file.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return f"오류: '{file_path}'는 텍스트(UTF-8) 파일이 아니어서 수정할 수 없습니다."
+    except OSError as exc:
+        return f"오류: '{file_path}' 파일을 읽지 못했습니다 ({exc})."
+
+    if target_text not in original:
+        return f"오류: '{file_path}'에서 바꿀 텍스트를 찾지 못했습니다."
+
+    updated = original.replace(target_text, replacement_text)
+    try:
+        target_file.write_text(updated, encoding="utf-8")
+    except OSError as exc:
+        return f"오류: '{file_path}' 파일을 수정하지 못했습니다 ({exc})."
+    return f"'{file_path}' 파일에서 일치하는 텍스트를 수정했습니다."
+
+
+@mcp.tool()
+def delete_file(file_path: str) -> str:
+    """Delete a file inside workspace; directories cannot be deleted."""
+    target_file = _resolve_safe_path(file_path)
+    if not target_file.exists():
+        return f"오류: '{file_path}' 파일을 찾을 수 없습니다."
+    if target_file.is_dir():
+        return f"오류: '{file_path}'는 디렉터리입니다. 디렉터리 삭제는 허용되지 않습니다."
+
+    try:
+        target_file.unlink()
+    except OSError as exc:
+        return f"오류: '{file_path}' 파일을 삭제하지 못했습니다 ({exc})."
+    return f"'{file_path}' 파일을 삭제했습니다."
+
+
 if __name__ == "__main__":
     # 로컬 MCP 표준 연결 방식인 stdio로 서버 실행
     mcp.run(transport="stdio")
