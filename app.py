@@ -2,6 +2,7 @@
 
 import asyncio
 import csv
+import hmac
 import os
 from pathlib import Path
 
@@ -17,6 +18,45 @@ from backend.config import DEFAULT_GEMINI_MODEL
 PROJECT_ROOT = Path(__file__).resolve().parent
 WORKSPACE_DIR = PROJECT_ROOT / "workspace"
 load_dotenv(PROJECT_ROOT / ".env")
+
+
+def _check_login(expected_password: str) -> None:
+    """Validate the submitted password before Streamlit reruns the app."""
+    entered_password = st.session_state.get("_openagent_login_password", "")
+    if hmac.compare_digest(
+        entered_password.encode("utf-8"), expected_password.encode("utf-8")
+    ):
+        st.session_state["authenticated"] = True
+        st.session_state["_openagent_login_succeeded"] = True
+        st.session_state.pop("_openagent_login_failed", None)
+    else:
+        st.session_state["_openagent_login_failed"] = True
+        st.session_state.pop("_openagent_login_succeeded", None)
+    st.session_state.pop("_openagent_login_password", None)
+
+
+def _authentication_gate() -> None:
+    """Show only a password form until the current Streamlit session is authenticated."""
+    expected_password = os.getenv("APP_PASSWORD")
+    if not expected_password:
+        return
+
+    if st.session_state.pop("_openagent_login_succeeded", False):
+        st.rerun()
+    if st.session_state.get("authenticated") is True:
+        return
+
+    with st.form("openagent_login_form"):
+        st.text_input("비밀번호", type="password", key="_openagent_login_password")
+        st.form_submit_button(
+            "로그인",
+            on_click=_check_login,
+            args=(expected_password,),
+        )
+
+    if st.session_state.pop("_openagent_login_failed", False):
+        st.error("비밀번호가 올바르지 않습니다.")
+    st.stop()
 
 
 def _workspace_files() -> list[Path]:
@@ -78,6 +118,8 @@ def _read_recent_logs() -> pd.DataFrame:
 
 def main() -> None:
     st.set_page_config(page_title="OpenAgent", page_icon="🤖", layout="wide")
+    _authentication_gate()
+
     st.title("OpenAgent - 자율 업무 에이전트")
     st.write(
         "자연어 요청을 Gemini가 해석하고, MCP 파일 서버의 읽기 도구를 실행한 뒤 "
@@ -165,6 +207,12 @@ def main() -> None:
                 st.dataframe(recent_logs, hide_index=True, use_container_width=True)
         except (OSError, UnicodeError, csv.Error, pd.errors.ParserError) as exc:
             st.warning(f"로그 파일을 읽지 못했습니다: {exc}")
+
+        if os.getenv("APP_PASSWORD"):
+            st.divider()
+            if st.button("잠금(로그아웃)", use_container_width=True):
+                st.session_state.pop("authenticated", None)
+                st.rerun()
 
     for message in st.session_state.messages:
         _render_message(message)
