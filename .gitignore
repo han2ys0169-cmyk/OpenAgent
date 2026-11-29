@@ -6,6 +6,9 @@ venv/
 # 환경 변수 및 API 키
 .env
 
+# 개인 대화 기록은 저장소에 커밋하지 않음
+database/chat_history.json
+
 # Python 캐시
 __pycache__/
 *.py[cod]

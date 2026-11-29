@@ -10,6 +10,7 @@ import streamlit as st
 from dotenv import load_dotenv
 
 from backend.agent import DEFAULT_BENCHMARK_PATH, OpenAgent
+from backend.chat_history import append_chat_message, load_chat_history, save_chat_history
 from backend.config import DEFAULT_GEMINI_MODEL
 
 
@@ -85,7 +86,7 @@ def main() -> None:
     st.caption("구조: Streamlit UI → OpenAgent 실행 엔진 → Gemini LLM ↔ MCP 파일 서버 → workspace/")
 
     if "messages" not in st.session_state:
-        st.session_state.messages = []
+        st.session_state.messages = load_chat_history()
     if "selected_workspace_file" not in st.session_state:
         st.session_state.selected_workspace_file = None
 
@@ -94,6 +95,15 @@ def main() -> None:
         model_name = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
         st.markdown("**현재 LLM 모델**")
         st.code(model_name, language=None)
+
+        sync_column, clear_column = st.columns(2)
+        with sync_column:
+            if st.button("대화 새로고침(동기화)", use_container_width=True):
+                st.session_state.messages = load_chat_history()
+        with clear_column:
+            if st.button("대화 내역 초기화", use_container_width=True):
+                save_chat_history([])
+                st.session_state.messages = []
 
         st.divider()
         st.subheader("workspace 파일")
@@ -165,7 +175,7 @@ def main() -> None:
         return
 
     user_message = {"role": "user", "content": prompt}
-    st.session_state.messages.append(user_message)
+    st.session_state.messages = append_chat_message(user_message)
     _render_message(user_message)
 
     agent = None
@@ -195,7 +205,7 @@ def main() -> None:
         )
         _show_execution_details(metadata)
 
-    st.session_state.messages.append(
+    st.session_state.messages = append_chat_message(
         {"role": "assistant", "content": answer, "metadata": metadata}
     )
     st.rerun()
