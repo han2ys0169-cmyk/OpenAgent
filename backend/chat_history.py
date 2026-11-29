@@ -75,3 +75,20 @@ def append_chat_message(message: dict, path: str | Path = CHAT_HISTORY_PATH) -> 
         messages.append(message)
         _write_unlocked(history_path, messages)
         return messages
+
+
+def update_chat_message(
+    message_id: str,
+    updates: dict,
+    path: str | Path = CHAT_HISTORY_PATH,
+) -> list[dict]:
+    """Update one message by ID without overwriting newer messages from other sessions."""
+    with _CHAT_HISTORY_LOCK:
+        history_path = Path(path)
+        messages = _read_unlocked(history_path)
+        for message in messages:
+            if message.get("message_id") == message_id:
+                message.update(updates)
+                _write_unlocked(history_path, messages)
+                break
+        return messages

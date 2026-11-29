@@ -5,7 +5,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from backend.chat_history import append_chat_message, load_chat_history, save_chat_history
+from backend.chat_history import (
+    append_chat_message,
+    load_chat_history,
+    save_chat_history,
+    update_chat_message,
+)
 
 
 class ChatHistoryTests(unittest.TestCase):
@@ -46,6 +51,21 @@ class ChatHistoryTests(unittest.TestCase):
         save_chat_history([], self.history_path)
 
         self.assertEqual(load_chat_history(self.history_path), [])
+
+    def test_update_changes_one_message_and_keeps_other_messages(self):
+        first = {"message_id": "first", "role": "assistant", "content": "승인 대기"}
+        second = {"role": "user", "content": "다음 요청"}
+        save_chat_history([first, second], self.history_path)
+
+        updated = update_chat_message(
+            "first",
+            {"content": "완료", "pending_action": {"status": "approved"}},
+            self.history_path,
+        )
+
+        self.assertEqual(updated[0]["content"], "완료")
+        self.assertEqual(updated[0]["pending_action"]["status"], "approved")
+        self.assertEqual(updated[1], second)
 
 
 if __name__ == "__main__":

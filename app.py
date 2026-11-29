@@ -5,13 +5,19 @@ import csv
 import hmac
 import os
 from pathlib import Path
+from uuid import uuid4
 
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
-from backend.agent import DEFAULT_BENCHMARK_PATH, OpenAgent
-from backend.chat_history import append_chat_message, load_chat_history, save_chat_history
+from backend.agent import DEFAULT_BENCHMARK_PATH, OpenAgent, PendingApproval
+from backend.chat_history import (
+    append_chat_message,
+    load_chat_history,
+    save_chat_history,
+    update_chat_message,
+)
 from backend.config import DEFAULT_GEMINI_MODEL
 
 
@@ -94,7 +100,7 @@ def _show_execution_details(metadata: dict | None) -> None:
         st.metric("소요 시간", f"{metadata.get('latency_ms', 0):,} ms")
         st.caption(f"모델: {metadata.get('model', '알 수 없음')}")
         st.caption("표시 항목은 도구 호출 기록과 처리 시간이며, 모델의 내부 추론 내용은 표시하지 않습니다.")
-        if not metadata.get("success", False):
+        if not metadata.get("success", False) and not metadata.get("pending_approval", False):
             st.warning("요청이 정상 완료되지 않았습니다.")
 
 
@@ -103,6 +109,98 @@ def _render_message(message: dict) -> None:
         st.markdown(message["content"])
         if message["role"] == "assistant":
             _show_execution_details(message.get("metadata"))
+            if message.get("pending_action"):
+                _render_pending_action(message)
+
+
+def _render_pending_action(message: dict) -> None:
+    pending_action = message["pending_action"]
+    tool_name = pending_action.get("tool_name", "알 수 없는 도구")
+    arguments = pending_action.get("arguments", {})
+    status = pending_action.get("status", "pending")
+
+    if status != "pending":
+        status_label = {"approved": "승인 후 처리 완료", "rejected": "거절 후 처리 완료"}.get(
+            status, status
+        )
+        st.caption(f"파일 작업 상태: {status_label}")
+        return
+
+    st.warning(f"파일 변경 승인 대기: `{tool_name}` — 아직 실행되지 않았습니다.")
+    st.json(arguments, expanded=True)
+
+    message_id = message.get("message_id")
+    active_id = st.session_state.get("pending_action_id")
+    agent = st.session_state.get("pending_agent")
+    if not message_id or message_id != active_id or agent is None:
+        st.caption("이 승인 요청은 요청을 시작한 브라우저 세션에서 처리할 수 있습니다.")
+        return
+
+    approve_column, reject_column = st.columns(2)
+    if approve_column.button("승인", key=f"approve_{message_id}", type="primary"):
+        _resume_pending_action(message, approved=True)
+        st.rerun()
+    if reject_column.button("거절", key=f"reject_{message_id}"):
+        _resume_pending_action(message, approved=False)
+        st.rerun()
+
+
+def _resume_pending_action(message: dict, *, approved: bool) -> None:
+    agent = st.session_state.get("pending_agent")
+    message_id = message.get("message_id")
+    if agent is None or not message_id:
+        return
+
+    status = "approved" if approved else "rejected"
+    try:
+        with st.spinner("승인 결과를 반영해 에이전트 응답을 마무리하고 있습니다..."):
+            result = asyncio.run(agent.resume_with_approval(approved=approved))
+        if isinstance(result, PendingApproval):
+            update = {
+                "content": "추가 파일 변경 작업에 대한 승인이 필요합니다.",
+                "pending_action": {
+                    "tool_name": result.tool_name,
+                    "arguments": result.arguments,
+                    "status": "pending",
+                },
+                "metadata": _metadata_to_dict(agent, pending_approval=True),
+            }
+        else:
+            update = {
+                "content": result,
+                "pending_action": {**message["pending_action"], "status": status},
+                "metadata": _metadata_to_dict(agent),
+            }
+    except Exception as exc:
+        update = {
+            "content": f"승인 처리 중 오류가 발생했습니다: {exc}",
+            "pending_action": {**message["pending_action"], "status": "error"},
+            "metadata": _metadata_to_dict(agent),
+        }
+
+    st.session_state.messages = update_chat_message(message_id, update)
+    if update["pending_action"]["status"] == "pending":
+        st.session_state.pending_agent = agent
+        st.session_state.pending_action_id = message_id
+    else:
+        st.session_state.pop("pending_agent", None)
+        st.session_state.pop("pending_action_id", None)
+
+
+def _metadata_to_dict(
+    agent: OpenAgent, *, pending_approval: bool = False
+) -> dict | None:
+    metadata = agent.last_run_metadata
+    if metadata is None:
+        return None
+    return {
+        "model": metadata.model,
+        "called_tools": metadata.called_tools,
+        "success": metadata.success,
+        "latency_ms": metadata.latency_ms,
+        "timestamp": metadata.timestamp,
+        "pending_approval": pending_approval,
+    }
 
 
 def _read_recent_logs() -> pd.DataFrame:
@@ -146,6 +244,8 @@ def main() -> None:
             if st.button("대화 내역 초기화", use_container_width=True):
                 save_chat_history([])
                 st.session_state.messages = []
+                st.session_state.pop("pending_agent", None)
+                st.session_state.pop("pending_action_id", None)
 
         st.divider()
         st.subheader("workspace 파일")
@@ -217,7 +317,13 @@ def main() -> None:
     for message in st.session_state.messages:
         _render_message(message)
 
-    prompt = st.chat_input("OpenAgent에게 업무를 요청하세요")
+    has_pending_action = bool(st.session_state.get("pending_action_id"))
+    if has_pending_action:
+        st.caption("대기 중인 파일 변경 요청을 승인하거나 거절한 뒤 새 요청을 입력할 수 있습니다.")
+    prompt = st.chat_input(
+        "OpenAgent에게 업무를 요청하세요",
+        disabled=has_pending_action,
+    )
     prompt = prompt or selected_prompt
     if not prompt:
         return
@@ -227,35 +333,40 @@ def main() -> None:
     _render_message(user_message)
 
     agent = None
-    answer = ""
-    error = None
+    answer: str
+    pending_action = None
     with st.chat_message("assistant"):
         with st.spinner("요청을 분석하고 MCP 도구를 실행하고 있습니다..."):
             try:
                 agent = OpenAgent()
-                answer = asyncio.run(agent.run(prompt))
+                result = asyncio.run(agent.run(prompt))
+                if isinstance(result, PendingApproval):
+                    answer = "파일 변경 작업에 대한 승인이 필요합니다."
+                    pending_action = {
+                        "tool_name": result.tool_name,
+                        "arguments": result.arguments,
+                        "status": "pending",
+                    }
+                else:
+                    answer = result
             except Exception as exc:  # Present setup, model, and MCP errors in the chat.
-                error = str(exc)
-                answer = f"요청을 처리하지 못했습니다: {error}"
+                answer = f"요청을 처리하지 못했습니다: {exc}"
 
         st.markdown(answer)
-        metadata_object = agent.last_run_metadata if agent else None
-        metadata = (
-            {
-                "model": metadata_object.model,
-                "called_tools": metadata_object.called_tools,
-                "success": metadata_object.success,
-                "latency_ms": metadata_object.latency_ms,
-                "timestamp": metadata_object.timestamp,
-            }
-            if metadata_object
-            else None
-        )
+        metadata = _metadata_to_dict(agent, pending_approval=bool(pending_action)) if agent else None
         _show_execution_details(metadata)
 
-    st.session_state.messages = append_chat_message(
-        {"role": "assistant", "content": answer, "metadata": metadata}
-    )
+    assistant_message = {
+        "message_id": uuid4().hex,
+        "role": "assistant",
+        "content": answer,
+        "metadata": metadata,
+    }
+    if pending_action:
+        assistant_message["pending_action"] = pending_action
+        st.session_state.pending_agent = agent
+        st.session_state.pending_action_id = assistant_message["message_id"]
+    st.session_state.messages = append_chat_message(assistant_message)
     st.rerun()
 
 

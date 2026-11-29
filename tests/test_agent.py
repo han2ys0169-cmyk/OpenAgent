@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 from google.genai import types
 
-from backend.agent import CSV_COLUMNS, MaxIterationsExceeded, OpenAgent
+from backend.agent import CSV_COLUMNS, MaxIterationsExceeded, OpenAgent, PendingApproval
 
 
 def run_async(coroutine):
@@ -73,6 +73,32 @@ class FakeSession:
                         "required": ["keyword"],
                     },
                 ),
+                SimpleNamespace(
+                    name="write_file",
+                    description="Create or replace a workspace file",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {
+                            "file_path": {"type": "string"},
+                            "content": {"type": "string"},
+                        },
+                        "required": ["file_path", "content"],
+                    },
+                ),
+                SimpleNamespace(
+                    name="edit_file",
+                    description="Replace text in a workspace file",
+                    inputSchema={"type": "object", "properties": {}},
+                ),
+                SimpleNamespace(
+                    name="delete_file",
+                    description="Delete a workspace file",
+                    inputSchema={
+                        "type": "object",
+                        "properties": {"file_path": {"type": "string"}},
+                        "required": ["file_path"],
+                    },
+                ),
             ]
         )
 
@@ -100,7 +126,7 @@ class AgentTests(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
-    def make_agent(self, responses, max_iterations=5):
+    def make_agent(self, responses, max_iterations=5, auto_approve=False):
         models = FakeModels(responses)
         llm = SimpleNamespace(
             client=SimpleNamespace(models=models),
@@ -111,6 +137,7 @@ class AgentTests(unittest.TestCase):
             max_iterations=max_iterations,
             benchmark_path=self.log_path,
             session_factory=self.session_factory,
+            auto_approve=auto_approve,
         )
         return agent, models
 
@@ -130,7 +157,14 @@ class AgentTests(unittest.TestCase):
         declarations = models.calls[0]["config"].tools[0].function_declarations
         self.assertEqual(
             [declaration.name for declaration in declarations],
-            ["list_files", "read_file", "search_files"],
+            [
+                "list_files",
+                "read_file",
+                "search_files",
+                "write_file",
+                "edit_file",
+                "delete_file",
+            ],
         )
         self.assertEqual(len(models.calls), 2)
         self.assertEqual(len(models.calls[1]["contents"]), 3)
@@ -171,6 +205,74 @@ class AgentTests(unittest.TestCase):
         with self.log_path.open(encoding="utf-8", newline="") as csv_file:
             rows = list(csv.DictReader(csv_file))
         self.assertEqual([row["prompt"] for row in rows], ["첫 요청", "두 번째 요청"])
+
+    def test_write_tool_pauses_until_approval_then_resumes(self):
+        agent, models = self.make_agent(
+            [
+                function_call_response(
+                    "write_file", {"file_path": "draft.txt", "content": "승인 후 작성"}
+                ),
+                text_response("draft.txt 파일을 만들었습니다."),
+            ]
+        )
+
+        pending = run_async(agent.run("초안 파일을 저장해 줘"))
+
+        self.assertIsInstance(pending, PendingApproval)
+        self.assertEqual(pending.tool_name, "write_file")
+        self.assertEqual(pending.arguments["file_path"], "draft.txt")
+        self.assertIsNotNone(pending.conversation_state)
+        self.assertEqual(self.session.called_tools, [])
+        self.assertEqual(len(models.calls), 1)
+
+        answer = run_async(agent.resume_with_approval(approved=True))
+
+        self.assertEqual(answer, "draft.txt 파일을 만들었습니다.")
+        self.assertEqual(
+            self.session.called_tools,
+            [("write_file", {"file_path": "draft.txt", "content": "승인 후 작성"})],
+        )
+        self.assertEqual(agent.last_run_metadata.called_tools, ["write_file"])
+        self.assertTrue(agent.last_run_metadata.success)
+        self.assertEqual(len(models.calls), 2)
+
+    def test_rejected_write_is_reported_to_model_without_tool_execution(self):
+        agent, models = self.make_agent(
+            [
+                function_call_response(
+                    "write_file", {"file_path": "draft.txt", "content": "거부될 내용"}
+                ),
+                text_response("요청하신 파일 변경을 취소했습니다."),
+            ]
+        )
+
+        pending = run_async(agent.run("파일을 작성해 줘"))
+        self.assertIsInstance(pending, PendingApproval)
+
+        answer = run_async(agent.resume_with_approval(approved=False))
+
+        self.assertEqual(answer, "요청하신 파일 변경을 취소했습니다.")
+        self.assertEqual(self.session.called_tools, [])
+        response_part = models.calls[1]["contents"][-1].parts[0].function_response
+        self.assertFalse(response_part.response["result"]["approved"])
+        self.assertEqual(agent.last_run_metadata.called_tools, [])
+        self.assertTrue(agent.last_run_metadata.success)
+
+    def test_auto_approve_executes_write_tool_without_pausing(self):
+        agent, _ = self.make_agent(
+            [
+                function_call_response(
+                    "write_file", {"file_path": "draft.txt", "content": "자동 승인"}
+                ),
+                text_response("파일을 작성했습니다."),
+            ],
+            auto_approve=True,
+        )
+
+        answer = run_async(agent.run("파일을 작성해 줘"))
+
+        self.assertEqual(answer, "파일을 작성했습니다.")
+        self.assertEqual(len(self.session.called_tools), 1)
 
 
 if __name__ == "__main__":
