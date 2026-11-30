@@ -410,6 +410,9 @@ def main() -> None:
 
     user_message = {"role": "user", "content": prompt}
     st.session_state.messages = append_chat_message(user_message)
+    # append_chat_message returns the latest shared history, including any
+    # messages another browser added since this Streamlit session last reran.
+    conversation_history = st.session_state.messages[:-1]
     _render_message(user_message)
 
     agent = None
@@ -419,7 +422,7 @@ def main() -> None:
         with st.spinner("요청을 분석하고 MCP 도구를 실행하고 있습니다..."):
             try:
                 agent = OpenAgent()
-                result = asyncio.run(agent.run(prompt))
+                result = asyncio.run(agent.run(prompt, history=conversation_history))
                 if isinstance(result, PendingApproval):
                     answer = "파일 변경 작업에 대한 승인이 필요합니다."
                     pending_action = {
