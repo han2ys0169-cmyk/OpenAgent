@@ -23,6 +23,7 @@ from backend.agent import (
     OpenAgent,
     PendingApproval,
     _build_gemini_contents,
+    _mcp_server_environment,
 )
 
 
@@ -148,6 +149,24 @@ class AgentTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp_dir.cleanup()
+
+    def test_mcp_subprocess_receives_only_supabase_workspace_settings(self):
+        environment = {
+            "SUPABASE_URL": "https://example.supabase.co",
+            "SUPABASE_SECRET_KEY": "test-secret",
+            "SUPABASE_STORAGE_BUCKET": "test-workspace",
+            "GEMINI_API_KEY": "must-not-be-forwarded",
+            "APP_PASSWORD": "must-not-be-forwarded",
+        }
+        with patch.dict("os.environ", environment, clear=True):
+            self.assertEqual(
+                _mcp_server_environment(),
+                {
+                    "SUPABASE_URL": "https://example.supabase.co",
+                    "SUPABASE_SECRET_KEY": "test-secret",
+                    "SUPABASE_STORAGE_BUCKET": "test-workspace",
+                },
+            )
 
     def make_agent(
         self, responses, max_iterations=5, auto_approve=False, max_duration_seconds=300.0
