@@ -90,6 +90,7 @@ class FakeQuery:
 class FakeBucket:
     def __init__(self):
         self.files = {}
+        self.upload_calls = []
 
     def list(self, prefix="", options=None):
         prefix = prefix.strip("/")
@@ -117,6 +118,10 @@ class FakeBucket:
         return self.files[path]
 
     def upload(self, path, content, file_options=None):
+        options = dict(file_options or {})
+        self.upload_calls.append((path, options))
+        if path in self.files and options.get("upsert") == "false":
+            raise FileExistsError(path)
         self.files[path] = content
 
     def remove(self, paths):
@@ -193,6 +198,27 @@ class SupabaseStoreTests(unittest.TestCase):
 
         self.store.delete_file(original_path)
         self.assertEqual(self.store.walk_files(), [])
+
+    def test_binary_upload_refuses_overwrite_unless_explicitly_enabled(self):
+        content = b"\x00\xffbinary payload"
+
+        self.store.upload_file_bytes(
+            "report.bin", content, content_type="application/octet-stream"
+        )
+        self.assertEqual(self.store.read_file_bytes("report.bin"), content)
+        self.assertEqual(
+            self.client.storage.bucket.upload_calls[-1][1],
+            {"upsert": "false", "content-type": "application/octet-stream"},
+        )
+
+        with self.assertRaises(FileExistsError):
+            self.store.upload_file_bytes("report.bin", b"replacement")
+
+        self.store.upload_file_bytes("report.bin", b"replacement", overwrite=True)
+        self.assertEqual(self.store.read_file_bytes("report.bin"), b"replacement")
+        self.assertEqual(
+            self.client.storage.bucket.upload_calls[-1][1]["upsert"], "true"
+        )
 
     def test_partial_supabase_configuration_is_reported(self):
         reset_supabase_store_for_tests()
