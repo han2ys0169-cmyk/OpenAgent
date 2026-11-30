@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import logging
+import os
 from pathlib import Path
 import sys
 import time
@@ -23,6 +24,11 @@ from backend.supabase_store import get_supabase_store
 logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BENCHMARK_PATH = PROJECT_ROOT / "evaluation" / "benchmark_logs.csv"
+MCP_SERVER_ENV_VARS = (
+    "SUPABASE_URL",
+    "SUPABASE_SECRET_KEY",
+    "SUPABASE_STORAGE_BUCKET",
+)
 CSV_COLUMNS = ["timestamp", "prompt", "model", "called_tools", "success", "latency_ms"]
 MAX_HISTORY_TURNS = 6
 MAX_HISTORY_CHARS = 16_000
@@ -181,17 +187,30 @@ class _AgentState:
 @asynccontextmanager
 async def _stdio_file_server() -> AsyncIterator[ClientSession]:
     """Start the file server as a subprocess and yield an initialized MCP session."""
+    # MCP stdio intentionally inherits only a small allowlist of environment
+    # variables by default. Pass only the settings needed for cloud workspace
+    # access so the child process uses the same Supabase bucket as the UI.
+    server_env = _mcp_server_environment()
     server_params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "mcp_servers.file_server"],
         cwd=PROJECT_ROOT,
-        env=None,
+        env=server_env,
         encoding="utf-8",
     )
     async with stdio_client(server_params) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
             yield session
+
+
+def _mcp_server_environment() -> dict[str, str]:
+    """Return only Supabase settings required by the file-server subprocess."""
+    return {
+        name: value
+        for name in MCP_SERVER_ENV_VARS
+        if (value := os.getenv(name)) is not None
+    }
 
 
 class OpenAgent:
