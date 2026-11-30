@@ -12,7 +12,16 @@ from unittest.mock import patch
 
 from google.genai import types
 
-from backend.agent import CSV_COLUMNS, MaxIterationsExceeded, OpenAgent, PendingApproval
+from backend.agent import (
+    CSV_COLUMNS,
+    MAX_HISTORY_CHARS,
+    MAX_HISTORY_MESSAGE_CHARS,
+    MAX_HISTORY_TURNS,
+    MaxIterationsExceeded,
+    OpenAgent,
+    PendingApproval,
+    _build_gemini_contents,
+)
 
 
 def run_async(coroutine):
@@ -147,7 +156,15 @@ class AgentTests(unittest.TestCase):
             [function_call_response("list_files"), text_response("파일은 notes.txt입니다.")]
         )
 
-        answer = run_async(agent.run("파일 목록을 보여줘"))
+        answer = run_async(
+            agent.run(
+                "파일 목록을 보여줘",
+                history=[
+                    {"role": "user", "content": "workspace는 뭐야?"},
+                    {"role": "assistant", "content": "작업 파일을 두는 곳입니다."},
+                ],
+            )
+        )
 
         self.assertEqual(answer, "파일은 notes.txt입니다.")
         self.assertEqual(self.session.called_tools, [("list_files", {})])
@@ -168,7 +185,12 @@ class AgentTests(unittest.TestCase):
             ],
         )
         self.assertEqual(len(models.calls), 2)
-        self.assertEqual(len(models.calls[1]["contents"]), 3)
+        self.assertEqual(len(models.calls[1]["contents"]), 5)
+        self.assertEqual(
+            [item.role for item in models.calls[1]["contents"]],
+            ["user", "model", "user", "model", "user"],
+        )
+        self.assertIn("notes.txt", str(models.calls[1]["contents"][-1].parts[0].function_response))
 
         with self.log_path.open(encoding="utf-8", newline="") as csv_file:
             reader = csv.DictReader(csv_file)
@@ -180,6 +202,72 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(json.loads(rows[0]["called_tools"]), ["list_files"])
         self.assertEqual(rows[0]["success"], "True")
         self.assertGreaterEqual(int(rows[0]["latency_ms"]), 0)
+
+    def test_run_sends_recent_completed_history_before_current_prompt(self):
+        agent, models = self.make_agent([text_response("회의록 요약입니다.")])
+        history = [
+            {"role": "user", "content": "회의록을 읽어줘"},
+            {"role": "assistant", "content": "회의록에는 다음 주 일정이 있습니다."},
+            {
+                "role": "user",
+                "content": "진행 중인 요청",
+            },
+            {
+                "role": "assistant",
+                "content": "승인을 기다립니다.",
+                "pending_action": {"status": "pending", "tool_name": "write_file"},
+            },
+        ]
+
+        self.assertEqual(
+            run_async(agent.run("그 일정만 다시 알려줘", history=history)),
+            "회의록 요약입니다.",
+        )
+
+        contents = models.calls[0]["contents"]
+        self.assertEqual([item.role for item in contents], ["user", "model", "user"])
+        texts = [item.parts[0].text for item in contents]
+        self.assertEqual(
+            texts,
+            ["회의록을 읽어줘", "회의록에는 다음 주 일정이 있습니다.", "그 일정만 다시 알려줘"],
+        )
+
+    def test_history_window_keeps_only_six_latest_complete_turns(self):
+        history = []
+        for index in range(MAX_HISTORY_TURNS + 2):
+            history.extend(
+                [
+                    {"role": "user", "content": f"질문-{index}"},
+                    {"role": "assistant", "content": f"답변-{index}"},
+                ]
+            )
+
+        contents = _build_gemini_contents("현재 질문", history)
+
+        self.assertEqual(len(contents), MAX_HISTORY_TURNS * 2 + 1)
+        self.assertEqual(contents[0].parts[0].text, "질문-2")
+        self.assertEqual(contents[-2].parts[0].text, "답변-7")
+        self.assertEqual(contents[-1].parts[0].text, "현재 질문")
+
+    def test_history_character_budget_and_long_messages_are_bounded(self):
+        history = []
+        for index in range(4):
+            history.extend(
+                [
+                    {"role": "user", "content": f"질문-{index}" + "가" * 6000},
+                    {"role": "assistant", "content": f"답변-{index}" + "나" * 6000},
+                ]
+            )
+
+        contents = _build_gemini_contents("현재 질문", history)
+        history_contents = contents[:-1]
+        total_chars = sum(
+            len(part.text or "") for item in history_contents for part in item.parts
+        )
+
+        self.assertLessEqual(total_chars, MAX_HISTORY_CHARS)
+        self.assertTrue(any("생략됨" in part.text for item in history_contents for part in item.parts))
+        self.assertEqual(contents[-1].parts[0].text, "현재 질문")
 
     def test_max_iterations_stops_tool_loop_and_logs_failure(self):
         agent, models = self.make_agent(

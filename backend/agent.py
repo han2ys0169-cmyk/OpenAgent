@@ -24,6 +24,70 @@ logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BENCHMARK_PATH = PROJECT_ROOT / "evaluation" / "benchmark_logs.csv"
 CSV_COLUMNS = ["timestamp", "prompt", "model", "called_tools", "success", "latency_ms"]
+MAX_HISTORY_TURNS = 6
+MAX_HISTORY_CHARS = 16_000
+MAX_HISTORY_MESSAGE_CHARS = 4_000
+
+
+def _clip_history_message(role: str, content: str) -> str:
+    """Bound a single past message while retaining the most useful section."""
+    if len(content) <= MAX_HISTORY_MESSAGE_CHARS:
+        return content
+    if role == "user":
+        return content[:MAX_HISTORY_MESSAGE_CHARS] + "\n[이전 사용자 메시지의 뒷부분은 생략됨]"
+    return "[이전 assistant 메시지의 앞부분은 생략됨]\n" + content[-MAX_HISTORY_MESSAGE_CHARS:]
+
+
+def _build_gemini_contents(prompt: str, history: list[dict] | None) -> list[types.Content]:
+    """Convert recent completed user/assistant turns to Gemini contents.
+
+    Pending approvals and incomplete exchanges are omitted. History is limited
+    to six completed turns and 16,000 characters; the new prompt is appended
+    separately and is never counted or duplicated in that history window.
+    """
+    turns: list[list[tuple[str, str]]] = []
+    active_turn: list[tuple[str, str]] | None = None
+    for message in history or []:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        content = message.get("content")
+        if role not in {"user", "assistant"} or not isinstance(content, str) or not content.strip():
+            continue
+        pending_action = message.get("pending_action")
+        if (
+            role == "assistant"
+            and isinstance(pending_action, dict)
+            and pending_action.get("status") == "pending"
+        ):
+            continue
+        if role == "user":
+            # A new user message replaces any incomplete prior turn.
+            active_turn = [("user", content)]
+        elif active_turn is not None:
+            active_turn.append(("model", content))
+            turns.append(active_turn)
+            active_turn = None
+
+    selected_turns: list[list[types.Content]] = []
+    used_chars = 0
+    for turn in reversed(turns[-MAX_HISTORY_TURNS:]):
+        converted = [
+            types.Content(
+                role=gemini_role,
+                parts=[types.Part(text=_clip_history_message(gemini_role, content))],
+            )
+            for gemini_role, content in turn
+        ]
+        turn_chars = sum(len(part.text or "") for item in converted for part in item.parts)
+        if used_chars + turn_chars > MAX_HISTORY_CHARS:
+            break
+        selected_turns.append(converted)
+        used_chars += turn_chars
+
+    contents = [item for turn in reversed(selected_turns) for item in turn]
+    contents.append(types.Content(role="user", parts=[types.Part(text=prompt)]))
+    return contents
 
 
 @dataclass(frozen=True)
@@ -114,7 +178,9 @@ class OpenAgent:
         self.last_run_metadata: AgentRunMetadata | None = None
         self._pending_state: _AgentState | None = None
 
-    async def run(self, prompt: str) -> str | PendingApproval:
+    async def run(
+        self, prompt: str, *, history: list[dict] | None = None
+    ) -> str | PendingApproval:
         """Answer a prompt or pause with PendingApproval before a file change."""
         if not prompt.strip():
             raise ValueError("prompt는 빈 값일 수 없습니다.")
@@ -123,7 +189,7 @@ class OpenAgent:
 
         state = _AgentState(
             prompt=prompt,
-            contents=[types.Content(role="user", parts=[types.Part(text=prompt)])],
+            contents=_build_gemini_contents(prompt, history),
             config=None,
             allowed_tool_names=set(),
             called_tools=[],
@@ -391,9 +457,14 @@ class OpenAgent:
             )
 
 
-async def run_agent(prompt: str, **agent_options: Any) -> str | PendingApproval:
+async def run_agent(
+    prompt: str,
+    *,
+    history: list[dict] | None = None,
+    **agent_options: Any,
+) -> str | PendingApproval:
     """Convenience function for running a single OpenAgent request."""
-    return await OpenAgent(**agent_options).run(prompt)
+    return await OpenAgent(**agent_options).run(prompt, history=history)
 
 
 if __name__ == "__main__":
