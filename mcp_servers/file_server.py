@@ -66,6 +66,11 @@ def list_files(sub_dir: str = "") -> list[str]:
 
     items = []
     for item in sorted(target_dir.iterdir()):
+        try:
+            item.resolve().relative_to(WORKSPACE_DIR)
+        except ValueError:
+            # Do not expose paths that escape the workspace through symlinks.
+            continue
         rel = item.relative_to(WORKSPACE_DIR).as_posix()
         items.append(f"{rel}/" if item.is_dir() else rel)
     return items if items else ["(빈 폴더입니다)"]
@@ -127,6 +132,12 @@ def search_files(keyword: str, sub_dir: str = "") -> list[str]:
     matches = []
     for file_path in target_dir.rglob("*"):
         if not file_path.is_file():
+            continue
+        try:
+            file_path.resolve().relative_to(WORKSPACE_DIR)
+        except ValueError:
+            # rglob yields symlinked files; reading one could disclose an
+            # arbitrary file outside the workspace.
             continue
         try:
             content = file_path.read_text(encoding="utf-8")

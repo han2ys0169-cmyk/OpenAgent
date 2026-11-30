@@ -144,6 +144,23 @@ class SupabaseStore:
             },
         )
 
+    def upload_file_bytes(
+        self,
+        path: str,
+        content: bytes,
+        content_type: str = "application/octet-stream",
+        overwrite: bool = False,
+    ) -> None:
+        """Upload arbitrary file bytes, refusing to replace objects by default."""
+        self.client.storage.from_(self.bucket).upload(
+            _encode_object_path(path),
+            content,
+            file_options={
+                "upsert": "true" if overwrite else "false",
+                "content-type": content_type,
+            },
+        )
+
     def delete_file(self, path: str) -> None:
         self.client.storage.from_(self.bucket).remove([_encode_object_path(path)])
 

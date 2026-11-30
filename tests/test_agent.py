@@ -13,10 +13,12 @@ from unittest.mock import patch
 from google.genai import types
 
 from backend.agent import (
+    AgentExecutionError,
     CSV_COLUMNS,
     MAX_HISTORY_CHARS,
     MAX_HISTORY_MESSAGE_CHARS,
     MAX_HISTORY_TURNS,
+    MaxDurationExceeded,
     MaxIterationsExceeded,
     OpenAgent,
     PendingApproval,
@@ -50,6 +52,17 @@ class FakeModels:
 
     def generate_content(self, **kwargs):
         self.calls.append(kwargs)
+        if kwargs["config"].response_mime_type == "application/json":
+            plan = {
+                "steps": [
+                    {
+                        "title": "요청 결과 확인",
+                        "done_when": "요청한 작업 결과를 확인합니다.",
+                    }
+                ],
+                "completion_criteria": "요청한 결과를 사용자에게 설명합니다.",
+            }
+            return text_response(json.dumps(plan, ensure_ascii=False))
         return self.responses.pop(0)
 
 
@@ -136,7 +149,9 @@ class AgentTests(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
-    def make_agent(self, responses, max_iterations=5, auto_approve=False):
+    def make_agent(
+        self, responses, max_iterations=5, auto_approve=False, max_duration_seconds=300.0
+    ):
         models = FakeModels(responses)
         llm = SimpleNamespace(
             client=SimpleNamespace(models=models),
@@ -145,6 +160,7 @@ class AgentTests(unittest.TestCase):
         agent = OpenAgent(
             llm_client=llm,
             max_iterations=max_iterations,
+            max_duration_seconds=max_duration_seconds,
             benchmark_path=self.log_path,
             session_factory=self.session_factory,
             auto_approve=auto_approve,
@@ -172,7 +188,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(agent.last_run_metadata.model, "fake-gemini-model")
         self.assertTrue(agent.last_run_metadata.success)
         self.assertGreaterEqual(agent.last_run_metadata.latency_ms, 0)
-        declarations = models.calls[0]["config"].tools[0].function_declarations
+        declarations = models.calls[1]["config"].tools[0].function_declarations
         self.assertEqual(
             [declaration.name for declaration in declarations],
             [
@@ -184,13 +200,13 @@ class AgentTests(unittest.TestCase):
                 "delete_file",
             ],
         )
-        self.assertEqual(len(models.calls), 2)
-        self.assertEqual(len(models.calls[1]["contents"]), 5)
+        self.assertEqual(len(models.calls), 3)
+        self.assertEqual(len(models.calls[2]["contents"]), 5)
         self.assertEqual(
-            [item.role for item in models.calls[1]["contents"]],
+            [item.role for item in models.calls[2]["contents"]],
             ["user", "model", "user", "model", "user"],
         )
-        self.assertIn("notes.txt", str(models.calls[1]["contents"][-1].parts[0].function_response))
+        self.assertIn("notes.txt", str(models.calls[2]["contents"][-1].parts[0].function_response))
 
         with self.log_path.open(encoding="utf-8", newline="") as csv_file:
             reader = csv.DictReader(csv_file)
@@ -202,6 +218,39 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(json.loads(rows[0]["called_tools"]), ["list_files"])
         self.assertEqual(rows[0]["success"], "True")
         self.assertGreaterEqual(int(rows[0]["latency_ms"]), 0)
+        self.assertEqual(agent.last_run_metadata.status, "completed")
+        self.assertEqual(agent.last_run_metadata.model_requests, 3)
+        self.assertEqual(agent.last_run_metadata.plan[0]["title"], "요청 결과 확인")
+        self.assertEqual(
+            agent.last_run_metadata.completion_criteria,
+            "요청한 결과를 사용자에게 설명합니다.",
+        )
+        self.assertEqual(agent.last_run_metadata.completed_actions[0]["status"], "completed")
+
+    def test_tool_error_result_is_passed_back_to_gemini(self):
+        agent, models = self.make_agent(
+            [
+                function_call_response("read_file", {"file_path": "missing.txt"}),
+                text_response("파일이 없어 요청을 완료하지 못했습니다."),
+            ]
+        )
+
+        async def return_tool_error(name, arguments):
+            self.session.called_tools.append((name, arguments))
+            return SimpleNamespace(
+                content=[SimpleNamespace(text="파일을 찾지 못했습니다.")],
+                structuredContent=None,
+                isError=True,
+            )
+
+        self.session.call_tool = return_tool_error
+
+        answer = run_async(agent.run("없는 파일을 확인해 줘"))
+
+        self.assertIn("완료하지 못했습니다", answer)
+        response_part = models.calls[2]["contents"][-1].parts[0].function_response
+        self.assertTrue(response_part.response["result"]["is_error"])
+        self.assertEqual(agent.last_run_metadata.completed_actions[0]["status"], "error")
 
     def test_run_sends_recent_completed_history_before_current_prompt(self):
         agent, models = self.make_agent([text_response("회의록 요약입니다.")])
@@ -277,13 +326,64 @@ class AgentTests(unittest.TestCase):
         with self.assertRaises(MaxIterationsExceeded):
             run_async(agent.run("계속 파일을 읽어줘"))
 
-        self.assertEqual(len(models.calls), 5)
+        self.assertEqual(len(models.calls), 6)
         self.assertEqual(len(self.session.called_tools), 5)
+        self.assertEqual(agent.last_run_metadata.status, "max_iterations")
         with self.log_path.open(encoding="utf-8", newline="") as csv_file:
             rows = list(csv.DictReader(csv_file))
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["success"], "False")
         self.assertEqual(len(json.loads(rows[0]["called_tools"])), 5)
+
+    def test_max_iteration_checkpoint_can_be_restored_and_resumed(self):
+        agent, models = self.make_agent(
+            [
+                *[
+                    function_call_response("read_file", {"file_path": "notes.txt"})
+                    for _ in range(5)
+                ],
+                text_response("저장된 작업을 이어서 완료했습니다."),
+            ]
+        )
+        with self.assertRaises(MaxIterationsExceeded):
+            run_async(agent.run("파일을 반복해서 확인해 줘"))
+
+        snapshot = agent.export_run_state()
+        restored_agent = OpenAgent(
+            llm_client=agent.llm_client,
+            benchmark_path=self.log_path,
+            session_factory=self.session_factory,
+        )
+        restored_agent.restore_run_state(snapshot)
+        self.assertTrue(restored_agent.can_resume)
+
+        answer = run_async(restored_agent.resume())
+
+        self.assertEqual(answer, "저장된 작업을 이어서 완료했습니다.")
+        self.assertEqual(restored_agent.last_run_metadata.status, "completed")
+        self.assertEqual(len(models.calls), 7)  # plan, five steps, resumed answer
+
+    def test_uncertain_file_mutation_checkpoint_is_not_resumed(self):
+        agent, _ = self.make_agent([text_response("계획")])
+        snapshot = {
+            "version": 1,
+            "prompt": "파일을 작성해 줘",
+            "contents": [
+                item.model_dump(mode="json", exclude_none=True)
+                for item in [types.Content(role="user", parts=[types.Part(text="파일을 작성해 줘")])]
+            ],
+            "status": "failed",
+            "action_in_progress": {
+                "tool_name": "write_file",
+                "arguments": {"file_path": "draft.txt", "content": "내용"},
+                "mutating": True,
+            },
+        }
+        agent.restore_run_state(snapshot)
+
+        self.assertFalse(agent.can_resume)
+        with self.assertRaisesRegex(AgentExecutionError, "실행 결과가 불확실"):
+            run_async(agent.resume())
 
     def test_benchmark_log_appends_each_run(self):
         agent, _ = self.make_agent([text_response("완료"), text_response("다시 완료")])
@@ -330,18 +430,29 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(pending.arguments["file_path"], "draft.txt")
         self.assertIsNotNone(pending.conversation_state)
         self.assertEqual(self.session.called_tools, [])
-        self.assertEqual(len(models.calls), 1)
+        self.assertEqual(len(models.calls), 2)
+        self.assertEqual(agent.last_run_metadata.status, "waiting_approval")
 
-        answer = run_async(agent.resume_with_approval(approved=True))
+        snapshot = agent.export_run_state()
+        restored_agent = OpenAgent(
+            llm_client=agent.llm_client,
+            benchmark_path=self.log_path,
+            session_factory=self.session_factory,
+        )
+        restored_agent.restore_run_state(snapshot)
+        self.assertTrue(restored_agent.can_resume)
+
+        answer = run_async(restored_agent.resume_with_approval(approved=True))
 
         self.assertEqual(answer, "draft.txt 파일을 만들었습니다.")
         self.assertEqual(
             self.session.called_tools,
             [("write_file", {"file_path": "draft.txt", "content": "승인 후 작성"})],
         )
-        self.assertEqual(agent.last_run_metadata.called_tools, ["write_file"])
-        self.assertTrue(agent.last_run_metadata.success)
-        self.assertEqual(len(models.calls), 2)
+        self.assertEqual(restored_agent.last_run_metadata.called_tools, ["write_file"])
+        self.assertTrue(restored_agent.last_run_metadata.success)
+        self.assertEqual(len(models.calls), 3)
+        self.assertEqual(restored_agent.last_run_metadata.status, "completed")
 
     def test_rejected_write_is_reported_to_model_without_tool_execution(self):
         agent, models = self.make_agent(
@@ -360,10 +471,20 @@ class AgentTests(unittest.TestCase):
 
         self.assertEqual(answer, "요청하신 파일 변경을 취소했습니다.")
         self.assertEqual(self.session.called_tools, [])
-        response_part = models.calls[1]["contents"][-1].parts[0].function_response
+        response_part = models.calls[2]["contents"][-1].parts[0].function_response
         self.assertFalse(response_part.response["result"]["approved"])
         self.assertEqual(agent.last_run_metadata.called_tools, [])
         self.assertTrue(agent.last_run_metadata.success)
+
+    def test_time_limit_is_reported_separately(self):
+        agent, _ = self.make_agent(
+            [text_response("계획")], max_duration_seconds=0.000001
+        )
+
+        with self.assertRaises(MaxDurationExceeded):
+            run_async(agent.run("작업을 수행해 줘"))
+
+        self.assertEqual(agent.last_run_metadata.status, "time_limit")
 
     def test_auto_approve_executes_write_tool_without_pausing(self):
         agent, _ = self.make_agent(

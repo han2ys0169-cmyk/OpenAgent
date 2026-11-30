@@ -83,6 +83,21 @@ class FileServerTests(unittest.TestCase):
             ],
         )
 
+    def test_list_and_search_ignore_symlinks_that_escape_workspace(self):
+        external_file = self.root / "linked-secret.txt"
+        external_file.write_text("secret marker outside workspace", encoding="utf-8")
+        linked_file = self.workspace / "linked-secret.txt"
+        try:
+            linked_file.symlink_to(external_file)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlink creation is unavailable: {exc}")
+
+        self.assertNotIn("linked-secret.txt", file_server.list_files())
+        self.assertEqual(
+            file_server.search_files("secret marker"),
+            ["'secret marker'와 일치하는 검색 결과가 없습니다."],
+        )
+
     def test_list_files_rejects_parent_directory_access(self):
         with self.assertRaises(ValueError):
             file_server.list_files("../")
